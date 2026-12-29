@@ -20,6 +20,11 @@ PERSONAL_EXT = {
     ".wma", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".txt", ".epub",
 }
 INSTALLER_EXT = {".iso", ".img", ".msi", ".zip", ".rar", ".7z", ".cab", ".dmg", ".tar", ".gz"}
+PROJECT_FILES = {"package.json", "package-lock.json", "npm-shrinkwrap.json", "pyproject.toml", "requirements.txt",
+                 "pyvenv.cfg", "pom.xml", "cargo.toml", "build.gradle", "go.mod", ".env", ".git"}
+VALUABLE_EXT = {".bak", ".old", ".sav", ".db", ".sqlite", ".sqlite3", ".pst", ".ost", ".sql", ".kdbx",
+                ".vhd", ".vhdx", ".vmdk", ".pem", ".key", ".pfx", ".sln", ".csproj", ".py", ".java",
+                ".ts", ".js", ".cpp", ".rs", ".csv", ".md"}
 SETUP_NAMES = ("setup", "install")
 
 
@@ -46,6 +51,11 @@ class DriveScan:
         self.kids: dict[str, list[str]] = {}    # child dir paths (original case)
         self.hidden: set[str] = set()
         self.big_files: list[tuple[str, int, float, float, bool]] = []  # path, size, mtime, atime, hidden
+        # Sparse metadata collected during the same walk. Do not open files to classify folders.
+        self.markers: dict[str, set[str]] = {}
+        self.valuable: set[str] = set()
+        self.incomplete: set[str] = set()
+        self.containers: set[str] = set()  # never recommend a whole parent of a project or sync root
         self.files = 0
         self.bytes = 0
         self.current = root
@@ -77,10 +87,20 @@ class DriveScan:
                     for e in it:
                         try:
                             if e.is_symlink() or e.is_junction():
+                                self.incomplete.add(key)
                                 continue  # never follow links: avoids loops and double counting
                             st = e.stat(follow_symlinks=False)
                             attrs = st.st_file_attributes
+                            if attrs & (NOT_ON_DISK | 0x400):  # reparse point or cloud placeholder
+                                self.incomplete.add(key)
                             if attrs & DIRECTORY:
+                                child = e.name.lower()
+                                if attrs & HIDDEN or child.startswith(("onedrive", "dropbox", "google drive", "icloud", ".")):
+                                    self.containers.add(key)
+                                if child == ".git":
+                                    self.markers.setdefault(key, set()).add(".git")
+                                if attrs & (NOT_ON_DISK | 0x400):
+                                    self.incomplete.add(nc(e.path))
                                 kids.append(e.path)
                                 if nc(e.path) not in self.estimated:
                                     stack.append(e.path)
@@ -95,6 +115,10 @@ class DriveScan:
                                 newest_big = max(newest_big, st.st_mtime)
                             name = e.name.lower()
                             ext = os.path.splitext(name)[1]
+                            if name in PROJECT_FILES:
+                                self.markers.setdefault(key, set()).add(name)
+                            if ext in VALUABLE_EXT or ext in {".zip", ".rar", ".7z", ".tar", ".gz"} or name.startswith(".env"):
+                                self.valuable.add(key)
                             if ext == ".exe":
                                 exe = True
                                 if name.startswith(SETUP_NAMES):
@@ -109,11 +133,13 @@ class DriveScan:
                             if size >= BIG_FILE:
                                 self.big_files.append((e.path, size, st.st_mtime, st.st_atime, bool(attrs & HIDDEN)))
                         except OSError:
-                            continue
+                            self.incomplete.add(key)
             except OSError:
-                pass
+                self.incomplete.add(key)
             if setup:  # game repacks: setup.exe next to big .bin archives
                 installer += bins
+            if key in self.markers:
+                self.valuable.add(key)
             self.size[key] = own
             self.count[key] = n
             self.newest[key] = newest
@@ -139,6 +165,12 @@ class DriveScan:
                 k = nc(kid)
                 if k not in self.size:
                     continue
+                if k in self.containers or k in self.markers:
+                    self.containers.add(key)
+                if k in self.incomplete:
+                    self.incomplete.add(key)
+                if k in self.valuable:
+                    self.valuable.add(key)
                 for stat in (self.size, self.count, self.personal, self.installer):
                     stat[key] += stat[k]
                 self.newest[key] = max(self.newest[key], self.newest[k])

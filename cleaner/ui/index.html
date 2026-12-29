@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>DriveSweep</title>
+<title>DriveSweep 1.2.0</title>
 <style>
 :root {
   --bg: #f4f6fa; --panel: #ffffff; --panel-2: #f8fafc; --line: #e3e8ef; --text: #0f172a; --muted: #64748b;
@@ -237,7 +237,7 @@ details summary { cursor: pointer; color: var(--muted); margin: 10px 0; outline:
 <div class="app">
   <header class="top">
     <button class="ghost hidden" id="back" title="Back to drives">&larr; Drives</button>
-    <div class="brand"><img class="brandlogo" src="logo.png" alt="">DriveSweep</div>
+    <div class="brand"><img class="brandlogo" src="logo.png" alt="">DriveSweep <span class="badge">1.2.0</span></div>
     <div class="spacer"></div>
     <button class="drivepill hidden" id="drivePill" title="Pick another drive"></button>
     <span class="pill warn hidden" id="notAdmin" title="Some folders can't be cleaned and app 'last used' dates are unknown">Not running as administrator</span>
@@ -247,7 +247,7 @@ details summary { cursor: pointer; color: var(--muted); margin: 10px 0; outline:
     <!-- 1. pick a drive -->
     <section class="wrap" id="v-drives">
       <h1>Which drive do you want to clean?</h1>
-      <div class="muted">DriveSweep scans the drive, then shows what's taking space and what you can safely delete.</div>
+      <div class="muted">DriveSweep scans the drive, then shows what's taking space and what you might want to remove.</div>
       <div class="drive-grid" id="driveGrid"></div>
     </section>
 
@@ -277,7 +277,7 @@ details summary { cursor: pointer; color: var(--muted); margin: 10px 0; outline:
         </div>
         <div class="stats">
           <div class="stat"><div class="v" id="dFree"></div><div class="l">Free now</div></div>
-          <div class="stat good"><div class="v" id="dCan"></div><div class="l">Can be freed</div></div>
+          <div class="stat good"><div class="v" id="dCan"></div><div class="l">Cleanup candidates</div></div>
         </div>
       </div>
 
@@ -311,7 +311,7 @@ details summary { cursor: pointer; color: var(--muted); margin: 10px 0; outline:
 const $ = (s) => document.querySelector(s);
 const api = () => window.pywebview.api;
 const DAY = 86400;
-const state = { icons: {}, drive: null, data: null, tab: "rec", explorePath: null, appSort: "size", appQuery: "", firstLoad: true };
+const state = { icons: {}, drive: null, data: null, tab: "rec", explorePath: null, appSort: "size", appQuery: "" };
 const sel = new Map();        // key -> item {key, action, path?, id?, title, size}
 let known = new Map();        // key -> item, for everything currently rendered
 
@@ -361,7 +361,9 @@ function fullness(pct) {  // same colors as the folder tree: blue → yellow →
   return pct >= 90 ? "var(--heat-4)" : pct >= 75 ? "var(--heat-3)" : pct >= 60 ? "var(--heat-2)" : "var(--heat-1)";
 }
 let drivesList = [];
+let scanSession = 0;
 async function loadDrives() {
+  scanSession++;
   show("drives");
   api().prescan();  // scan every drive in the background, so opening one is instant
   drivesList = await api().drives();
@@ -407,40 +409,60 @@ async function startScan(drive, fresh = false) {
   state.drive = drive;
   state.explorePath = drive;
   tree.open.clear(); tree.cache.clear(); tree.limit.clear();
-  state.firstLoad = true;
   state.icons = {};
   sel.clear();
-  await api().start_scan(drive, fresh);
-  if ((await api().scan_status()).state === "done") return loadOverview();
+  const token = ++scanSession;
   show("scan");
-  $("#scanTitle").textContent = "Scanning " + drive.replace("\\", "");
-  $("#scanPct").textContent = "0%"; $("#scanBar").style.width = "0";
-  $("#scanNums").textContent = "Starting..."; $("#scanPath").textContent = "";
-  pollScan();
+  $("#scanTitle").textContent = "Opening " + drive.slice(0, 2);
+  $("#scanPct").textContent = "…";
+  $("#scanBar").style.width = "0";
+  $("#scanNums").textContent = "Checking drive status...";
+  $("#scanPath").textContent = "";
+  $("#cancelScan").disabled = false;
+  try {
+    await api().start_scan(drive, fresh);
+    while (token === scanSession) {
+      const s = await api().scan_status();
+      if (token !== scanSession) return;
+      if (s.state === "cancelled") return loadDrives();
+      if (s.state === "done") {
+        $("#scanNums").textContent = "Preparing recommendations...";
+        $("#scanBar").style.width = "100%";
+        $("#scanPct").textContent = "100%";
+        $("#scanPath").textContent = "";
+        $("#cancelScan").disabled = true;
+        return await loadOverview(token);
+      }
+      displayProgress(s);
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+  } catch (error) {
+    if (token !== scanSession) return;
+    show("scan");
+    $("#scanTitle").textContent = "Could not open " + drive.slice(0, 2);
+    $("#scanPct").textContent = "!";
+    $("#scanNums").textContent = "Use Back to try again.";
+    $("#scanPath").textContent = String(error);
+    $("#cancelScan").disabled = true;
+  }
 }
-async function pollScan() {
-  const s = await api().scan_status();
-  if (s.state === "cancelled") return loadDrives();
-  if (s.state === "done") return loadOverview();
+function displayProgress(s) {
   const pct = Math.min(99, Math.floor(s.bytes / Math.max(1, s.drive.used) * 100));
   $("#scanPct").textContent = pct + "%";
   $("#scanPct").classList.add("grad");
   $("#scanBar").style.width = pct + "%";
   $("#scanNums").textContent = s.state === "apps" ? s.phase : `${s.files.toLocaleString()} files · ${size(s.bytes)} checked`;
   $("#scanPath").textContent = s.current;
-  setTimeout(pollScan, 250);
+
 }
 $("#cancelScan").onclick = () => api().cancel_scan();
 $("#rescan").onclick = () => startScan(state.drive, true);
 
-async function loadOverview() {
+async function loadOverview(token = scanSession) {
   const d = await api().overview();
+  if (token !== scanSession) return;
   state.data = d;
   $("#notAdmin").classList.toggle("hidden", d.admin);
-  if (state.firstLoad) {  // pre-select everything that is safe
-    state.firstLoad = false;
-    for (const s of d.suggestions) if (s.risk === "safe") { const it = sugItem(s); sel.set(it.key, it); }
-  }
   show("drive");
   renderAll();
   if (!Object.keys(state.icons).length) api().icons().then((icons) => { state.icons = icons; renderApps(); renderRec(); });
@@ -527,7 +549,15 @@ document.addEventListener("change", (e) => {
     document.querySelectorAll(`input[data-key="${CSS.escape(t.dataset.key)}"]`).forEach((b) => b.checked = t.checked);
     updateBar();
   } else if (t.dataset.group) {
-    t.closest(".card").querySelectorAll(".card-body input[data-key]").forEach((b) => {
+    const card = t.closest(".card");
+    if (t.checked && card.querySelector("[data-expand]")) {
+      expanded.add(t.dataset.group);
+      card.classList.add("open");
+      openGroups.add(t.dataset.group);
+      card.querySelectorAll(".row.hidden").forEach(r => r.classList.remove("hidden"));
+      card.querySelector("[data-expand]").closest(".more").remove();
+    }
+    card.querySelectorAll(".card-body input[data-key]").forEach((b) => {
       const it = known.get(b.dataset.key);
       b.checked = t.checked;
       if (t.checked && it) sel.set(it.key, it); else sel.delete(b.dataset.key);
@@ -544,72 +574,73 @@ document.addEventListener("click", (e) => {
 
 // ---------- recommended ----------
 const GROUPS = [
-  ["cache", "Cache & temporary files", "Safe to delete. Apps and Windows rebuild these when needed.", "safe", ICON.broom],
-  ["junkfiles", "Crash dumps, logs & backup files", "Leftover files nobody reads. Hidden ones included.", "safe", ICON.file],
-  ["system", "Windows & temporary leftovers", "Files from past Windows upgrades, temporary folders installers left behind, and system features you can switch off.", "safe", ICON.win],
-  ["launcher", "Game launcher leftovers", "Files from games you uninstalled and old downloads that Steam itself no longer uses.", "safe", ICON.game],
-  ["games", "Games & programs you don't use anymore", "No installed program, launcher, shortcut or service uses these, and nothing in them has been opened in a long time.", "review", ICON.game],
-  ["installers", "Installers, setup files & disk images", "Game repacks, setup folders, ISOs and archives. Once something is installed, its installer isn't needed.", "review", ICON.box],
-  ["apps", "Apps you haven't used in 3+ months", "Deleting runs the app's own uninstaller, then offers to delete what it leaves behind.", "review", ICON.app],
-  ["leftover", "Leftovers from removed programs", "Settings and data folders from programs that are no longer installed.", "review", ICON.box],
-  ["downloads", "Old installers & archives in Downloads", "Setup files and zips you already used.", "review", ICON.file],
-  ["dupes", "Duplicate files", "Identical copies of the same file. The oldest copy is kept.", "review", ICON.file],
-  ["large", "Big files you haven't opened in 6+ months", "Your own files. Check them before deleting.", "review", ICON.clock],
-  ["old", "Folders untouched for over a year", "Nothing uses them and nothing inside has changed in a long time.", "review", ICON.folder],
-  ["personal", "Old photos, videos & documents", "Your own files that haven't changed in over a year. Only delete what you've backed up or don't want.", "review", ICON.clock],
+  ["cache", "Cache & temporary files", "Check temporary files and the Recycle Bin before permanent removal.", ICON.broom],
+  ["junkfiles", "Crash dumps, logs & backup files", "Some logs help with diagnostics. Keep backups you still need.", ICON.file],
+  ["system", "Windows & temporary leftovers", "Files from past Windows upgrades, temporary folders installers left behind, and system features you can switch off.", ICON.win],
+  ["launcher", "Game launcher leftovers", "Files from games you uninstalled and old downloads that Steam itself no longer uses.", ICON.game],
+  ["games", "Possibly inactive games & programs", "File dates or launch records suggest inactivity. Check save files and settings before removal.", ICON.game],
+  ["installers", "Installers, setup files & disk images", "Game repacks, setup folders, ISOs and archives. Once something is installed, its installer isn't needed.", ICON.box],
+  ["apps", "Apps you haven't used in 3+ months", "Deleting runs the app's own uninstaller, then offers to delete what it leaves behind.", ICON.app],
+  ["leftover", "Possible app leftovers", "No installation matched these folders. Check the contents before deleting.", ICON.box],
+  ["folders", "Old folders", "No recent file changes. Check the contents before deleting the entire folder.", ICON.folder],
+  ["dependencies", "Project dependencies", "Older node_modules and Python environments. Make sure you can rebuild them.", ICON.box],
+  ["downloads", "Old downloads", "Check that you can download them again. Archives can contain personal files.", ICON.file],
+  ["dupes", "Duplicate files", "Identical copies of the same file. The oldest copy is kept.", ICON.file],
+  ["large", "Large personal files", "Your own files. Check them before deleting.", ICON.clock],
 ];
 const LAST_KIND = { opened: "Opened", changed: "Changed", used: "Last used" };  // what each date means
 const GROUP_COLOR = {
   cache: "var(--heat-1)", junkfiles: "var(--heat-2)", system: "var(--heat-1)", launcher: "var(--heat-3)", games: "var(--heat-4)",
   installers: "var(--heat-3)", apps: "var(--heat-2)", leftover: "var(--folder)", downloads: "var(--heat-1)", dupes: "var(--heat-2)",
-  large: "var(--heat-3)", old: "var(--folder)", personal: "var(--heat-1)",
+  large: "var(--heat-3)",
 };
-const openGroups = new Set(["cache", "junkfiles", "system"]);
 const expanded = new Set();
+const openGroups = new Set(["folders", "dependencies", "cache", "junkfiles", "system"]);
+
 
 function badges(s) {
   const b = [];
-  if (s.risk === "safe") b.push('<span class="badge safe">Safe</span>');
   if (s.hidden) b.push('<span class="badge">Hidden</span>');
   if (s.in_use && s.in_use.length) b.push(`<span class="badge warn" title="Running now">In use by ${esc(s.in_use[0])}</span>`);
   return b.length ? `<span class="badges">${b.join("")}</span>` : "";
 }
 
 function renderRec() {
-  const list = state.data.suggestions;
-  if (!list.length) { $("#tab-rec").innerHTML = '<div class="card empty">Nothing to suggest on this drive. It\'s already clean.</div>'; return; }
   const d = state.data;
+  const category = {old:"folders",personal:"folders",data:"folders",archives:"folders",media:"large",download:"downloads"};
+  const list = d.suggestions.map(s => ({...s, group:category[s.group] || s.group}));
+  if (!d.suggestions.length) { $("#tab-rec").innerHTML = '<div class="card empty">No candidates found on this drive.</div>'; return; }
   const basis = d.remembers_since
-    ? `<div class="muted" style="font-size:13px;margin:-4px 0 12px">"Not opened" is based on Windows' own record of when each program was last started, which goes back to ${new Date(d.remembers_since * 1000).toLocaleDateString(undefined, { month: "long", year: "numeric" })}.</div>`
-    : `<div class="notice">${d.admin ? "Windows' record of when programs were last opened isn't available on this PC" : "Run DriveSweep as administrator so it can read when each program was last opened"}, so unused games and programs are judged by file dates only (a year without changes). ${d.admin ? "" : "You'll get more and better suggestions."}</div>`;
-  $("#tab-rec").innerHTML = basis + GROUPS.map(([g, title, desc, risk, icon]) => {
+    ? `<div class="muted" style="font-size:13px;margin:0 0 12px">Launch history is partial. Earliest record: ${new Date(d.remembers_since * 1000).toLocaleDateString()}.</div>`
+    : '<div class="notice">Windows launch history is unavailable. Dates alone do not prove an app is unused.</div>';
+  $("#tab-rec").innerHTML = basis + GROUPS.map(([g, title, desc, icon]) => {
     const items = list.filter((s) => s.group === g).sort((a, b) => b.size - a.size);
     if (!items.length) return "";
     const total = items.reduce((a, s) => a + s.size, 0);
-    const shown = expanded.has(g) ? items : items.slice(0, 8);
-    const rows = shown.map((s) => {
+    const rows = items.map((s, index) => {
       const key = register(sugItem(s));
       const sub = s.path ? `<div class="sub mono ellipsis">${esc(s.path)}</div>` : "";
       const reveal = s.path ? `<button class="ghost small" data-reveal="${esc(s.path)}" title="Show in File Explorer">${ICON.open}</button>` : "";
       const app = s.action === "uninstall" ? state.data.apps.find((a) => a.id === s.id) : null;
-      return `<div class="row"><label style="display:flex">${check(key)}</label>${app ? avatar(app) : ""}
-        <div class="main"><div class="title"><span class="name">${esc(s.title)}</span>${badges(s)}</div><div class="sub">${esc(s.detail)}</div>${sub}</div>
+      return `<div class="row${index >= 8 && !expanded.has(g) ? " hidden" : ""}"><label style="display:flex">${check(key)}</label>${app ? avatar(app) : ""}
+        <div class="main"><div class="title"><span class="name">${esc(s.title)}</span>${badges(s)}</div><div class="sub">${s.count && !s.single_file ? s.count.toLocaleString()+" files · " : ""}${esc(s.detail)}</div>${sub}</div>
         <div class="when">${s.last_used ? LAST_KIND[s.last_kind || "changed"] + " " + ago(s.last_used) : ""}</div>
         <div class="size">${size(s.size)}</div><div class="acts">${reveal}</div></div>`;
     }).join("");
-    const more = items.length > shown.length ? `<div class="more"><button class="ghost small" data-expand="${g}">Show all ${items.length}</button></div>` : "";
+
     return `<div class="card ${openGroups.has(g) ? "open" : ""}" data-g="${g}">
       <div class="card-head"><input type="checkbox" data-group="${g}" onclick="event.stopPropagation()">
         <div class="ico" style="--c:${GROUP_COLOR[g] || "var(--accent)"}">${icon}</div>
-        <div class="t"><h2>${esc(title)} <span class="badges"><span class="badge ${risk === "safe" ? "safe" : "warn"}">${risk === "safe" ? "Safe to delete" : "Review first"}</span></span></h2><div class="muted" style="font-size:13px">${esc(desc)} · ${items.length} item${items.length === 1 ? "" : "s"}</div></div>
+        <div class="t"><h2>${esc(title)} <span class="badges"><span class="badge warn">Review first</span></span></h2><div class="muted" style="font-size:13px">${esc(desc)} · ${items.length} item${items.length === 1 ? "" : "s"}</div></div>
         <div class="sz">${size(total)}</div>${ICON.chev}</div>
-      <div class="card-body">${rows}${more}</div></div>`;
+      <div class="card-body">${rows}${items.length > 8 && !expanded.has(g) ? `<div class="more"><button class="ghost small" data-expand="${g}">Show all ${items.length}</button></div>` : ""}</div></div>`;
   }).join("");
   document.querySelectorAll("#tab-rec .card").forEach(syncGroupBox);
 }
 $("#tab-rec").addEventListener("click", (e) => {
-  const ex = e.target.closest("[data-expand]");
-  if (ex) { expanded.add(ex.dataset.expand); return renderRec(); }
+
+  const expand = e.target.closest("[data-expand]");
+  if (expand) { expanded.add(expand.dataset.expand); return renderRec(); }
   const head = e.target.closest(".card-head");
   if (head && !e.target.closest("input")) {
     const card = head.parentElement;
@@ -898,6 +929,8 @@ dlg.addEventListener("cancel", (e) => { if (dlg.dataset.busy) e.preventDefault()
 
 async function confirmRun(items) {
   items = items.filter(Boolean);
+  const pathsSelected = new Set(items.filter(i=>i.path).map(i=>i.path.toLowerCase()));
+  items = items.filter(i=>!i.path || ![...pathsSelected].some(parent=>i.path.toLowerCase().startsWith(parent + String.fromCharCode(92))));
   if (!items.length) return;
   const total = items.reduce((a, i) => a + (i.size || 0), 0);
   const paths = items.filter((i) => i.path).map((i) => i.path);
@@ -958,14 +991,19 @@ async function run(items) {
   $("#jSub").textContent = "Done";
   await tick(500);
   delete dlg.dataset.busy;
-  for (const i of items) sel.delete(i.key);
+  for (const i of items) {
+    sel.delete(i.key);
+    if (i.path) for (const [key, child] of sel) {
+      if (child.path?.toLowerCase().startsWith(i.path.toLowerCase()+String.fromCharCode(92))) sel.delete(key);
+    }
+  }
   showResult(r);
   await loadOverview();
 }
 
 function showResult(r) {
   const skipped = r.skipped.map((s) => `<div class="row"><div class="main"><div class="sub mono ellipsis">${esc(s.path)}</div></div><div class="muted" style="font-size:12px;flex:none">${esc(s.reason)}</div></div>`).join("");
-  const left = r.leftovers.map((f, i) => `<div class="row"><label style="display:flex"><input type="checkbox" data-left="${i}" ${f.in_use.length ? "" : "checked"}></label>
+  const left = r.leftovers.map((f, i) => `<div class="row"><label style="display:flex"><input type="checkbox" data-left="${i}"></label>
       <div class="main"><div class="title ellipsis">${esc(f.path.split("\\").pop())} <span class="muted" style="font-weight:400">from ${esc(f.app)}</span></div><div class="sub mono ellipsis">${esc(f.path)}</div></div>
       <div class="size">${size(f.size)}</div></div>`).join("");
   const freed = Math.max(r.freed, r.counted);
@@ -980,7 +1018,8 @@ function showResult(r) {
   if (left) $("#rLeft").onclick = () => {
     const pick = [...document.querySelectorAll("[data-left]:checked")].map((b) => r.leftovers[+b.dataset.left]);
     const items = pick.map((f) => ({ key: "p:" + f.path.toLowerCase(), action: "delete", path: f.path, title: f.path.split("\\").pop(), size: f.size }));
-    if (items.length) run(items); else dlg.close();
+    dlg.close();
+    if (items.length) confirmRun(items);
   };
 }
 

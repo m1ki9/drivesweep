@@ -1,20 +1,14 @@
-"""Finds folders you don't use anymore: leftover games and programs, old installers, launcher leftovers.
+"""Identify possible leftovers and directories worth inspecting, using scan metadata only.
 
-Every candidate must pass all of these:
-  1. nothing points at it: no installed program, launcher, service, autostart entry or running program
-     (hard references), and no shortcut unless Windows' launch records show it hasn't been opened for 6 months;
-  2. nothing inside was launched recently, according to Windows' launch records (Prefetch), when available;
-  3. nothing big inside changed recently (configs and logs are ignored, games touch those without being played);
-  4. it's big enough to matter.
-Folders that are mostly photos, videos or documents are reported separately, never as leftovers.
-The topmost qualifying folder is reported, so one old games folder shows up as one item, not fifty.
+Dates are evidence of changes, never proof that a directory is unused.
+Folder candidates require a fresh validation before deletion.
 """
 from __future__ import annotations
 
 import os
 import time
 
-from cleaner.delete import protected_reason
+from cleaner.delete import USER_FOLDERS, protected_reason
 from cleaner.scan import DriveScan, nc, under
 
 DAY = 86400
@@ -64,20 +58,43 @@ def find(drive: str, scan: DriveScan, evidence: dict, known_names: list[str], sk
     hard, soft = evidence["hard"], evidence["soft"]
     launched = evidence["launched"]
     since = evidence["remembers_since"]
-    # launch records only prove "unused" if Windows remembers far enough back
+    # Only use negative launch evidence when the available record spans several months.
     records = bool(launched) and since is not None and now - since > 90 * DAY
     program_areas = [nc(p) for p in (os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", ""),
                                      os.environ.get("ProgramData", "")) if p]
     out: list[dict] = []
 
-    def container(path: str) -> bool:
-        """A protected folder whose contents may still be cleaned (e.g. C:\\Users, Program Files)."""
-        return not protected_reason(os.path.join(path, "x"))
+    # Compare ancestors once rather than testing every installed path for every directory.
+    blocked = set(skip) | set(hard)
+    contains_blocked = set()
+    if any(under(nc(drive), b) for b in blocked):
+        return []
+    for item in blocked:
+        parent = os.path.dirname(item)
+        while parent != item and parent not in contains_blocked:
+            contains_blocked.add(parent)
+            item, parent = parent, os.path.dirname(parent)
+    profile = nc(os.environ["USERPROFILE"]) if os.environ.get("USERPROFILE") else None
+
+    users = nc(os.path.join(drive, "Users"))
+    program_areas.extend(nc(os.path.join(drive, p)) for p in ("Program Files", "Program Files (x86)", "ProgramData"))
+
+    def review(k: str, group: str, reason: str) -> dict:
+        return {"group": group, "action": "checked_delete", "last": scan.newest[k], "last_kind": "changed",
+                "count": scan.count[k], "detail": reason}
+
+    def dependency(k: str) -> str | None:
+        parent = scan.markers.get(os.path.dirname(k), set())
+        name = os.path.basename(k)
+        if name == "node_modules" and "package.json" in parent and parent & {"package-lock.json", "npm-shrinkwrap.json"}:
+            return "Node dependencies. Check for local edits and verify npm ci works before removing."
+        if name in (".venv", "venv") and "pyvenv.cfg" in scan.markers.get(k, ()) and "requirements.txt" in parent:
+            return "Python environment. Check for local files and unlisted packages before rebuilding."
+        return None
 
     def judge(path: str, k: str) -> dict | None | bool:
         """A candidate dict, False = don't look inside, None = look inside."""
         size = scan.size.get(k, 0)
-        name = os.path.basename(path)
         changed_at = scan.newest_big.get(k) or scan.newest.get(k) or now
         touched_at = scan.newest.get(k) or now
         changed, touched = now - changed_at, now - touched_at
@@ -89,67 +106,86 @@ def find(drive: str, scan: DriveScan, evidence: dict, known_names: list[str], sk
             parts = k[len(area):].strip("\\").split("\\")
             if any(p.startswith(SYSTEM_VENDORS) or (len(_key(p)) >= 4 and any(_key(p) in n for n in known_names)) for p in parts):
                 return False
-        if used_by(path):
+        if used_by(path) or (ran and now - ran < 180 * DAY):
+            return False if dependency(k) else None
+        if k in scan.incomplete:
             return None
+        dep = dependency(k)
+        if dep:
+            if not pointed and not in_program_area and touched >= 30 * DAY:
+                return review(k, "dependencies", dep)
+            return False
+        if k in scan.markers or k in scan.containers:
+            return None  # descend into project containers, keeping source trees out of cleanup
 
-        personal = scan.personal.get(k, 0) / max(size, 1)
+        personal = scan.personal.get(k, 0)
         installer = scan.installer.get(k, 0) / max(size, 1)
-        if installer >= 0.6 and changed > 30 * DAY:
-            repack = scan.has_exe.get(k) and scan.installer.get(k, 0) > 0.6 * size and any(
-                w in name.lower() for w in ("repack", "fitgirl", "dodi", "elamigos", "gog", "setup", "installer"))
-            return {"group": "installers", "last": changed_at, "last_kind": "changed", "detail": (
-                "Game installer (repack). Once the game is installed, these setup files aren't needed." if repack else
-                f"Setup files, disk images and archives ({round(installer * 100)}% of the folder).")}
-        if personal >= 0.3:  # even a partly-personal folder is never called a leftover
-            if touched > 365 * DAY and size >= 500 * MB:
-                return {"group": "personal", "last": touched_at, "last_kind": "changed",
-                        "detail": "Mostly photos, videos or documents. Back up anything you want to keep."}
-            return False  # never dig into personal folders for "leftovers"
+        if personal or k in scan.valuable or (installer and not scan.has_exe.get(k)):
+            # A single save, database, source file or photo can matter more than GBs of data.
+            if not in_program_area and not pointed and touched >= 60 * DAY:
+                if personal:
+                    return review(k, "personal", "Contains documents or media. Verify your backup first.")
+                if k in scan.valuable and (not installer or scan.has_exe.get(k)):
+                    return review(k, "data", "May contain source code, saves, backups or databases. Check carefully.")
+                return review(k, "archives", "Contains compressed archives or disk images. Check for unique files.")
+            return None
+        if installer >= 0.6 and size >= 200 * MB and touched > 30 * DAY and not pointed:
+            return {"group": "installers", "last": touched_at, "last_kind": "changed",
+                    "detail": f"Setup files and archives account for {round(installer * 100)}%. Verify installation first."}
         if scan.has_exe.get(k):
+            if size < 200 * MB:
+                return None
             if records:
-                if ran and now - ran < 180 * DAY:
-                    return None  # something in here is used: judge the subfolders one by one
                 if changed < 60 * DAY:
                     return None
                 if ran:
-                    last, kind, why = ran, "opened", "No installed program, launcher or shortcut needs it."
+                    last, kind, why = ran, "opened", "Last recorded launch was at least 180 days ago."
                 else:
                     last, kind, why = changed_at, "changed", "Windows has no record of it being opened."
             else:
                 if pointed or changed < 365 * DAY:
                     return None
-                last, kind, why = changed_at, "changed", "No shortcut or installed program uses it."
-            if name.lower() in ("steam", "steamlibrary"):
-                why = "Old Steam folder that Steam no longer uses. " + why
+                last, kind, why = changed_at, "changed", "No matching shortcut found. Large files have not changed in a year."
             return {"group": "games", "detail": why, "last": last, "last_kind": kind}
-        if touched > 365 * DAY and size >= 500 * MB and not pointed and not in_program_area:
-            return {"group": "old", "last": touched_at, "last_kind": "changed",
-                    "detail": "No program, shortcut or launcher uses it."}
+        if touched >= 30 * DAY and not pointed and not in_program_area:
+            return review(k, "old", "No known program references. Check what is inside.")
         return None
 
-    stack = [(drive, 0)]
+    stack = [drive]
     while stack:
-        parent, depth = stack.pop()
-        for kid in scan.kids.get(nc(parent), []):
+        parent = stack.pop()
+        pk = nc(parent)
+        for kid in scan.kids.get(pk, []):
             k = nc(kid)
             size = scan.size.get(k, 0)
-            if size < 100 * MB or any(under(k, s) for s in skip) or any(under(k, h) for h in hard):
+            name = os.path.basename(k)
+            if size < 25 * MB or k in blocked or k in scan.estimated:
+                continue
+            if name.startswith(("onedrive", "dropbox", "google drive", "icloud")) or name in {
+                "appdata", ".git", ".svn", ".ssh", ".aws", ".gnupg", "windowsapps", "system volume information"
+            }:
+                continue
+            if name in {"node_modules", ".venv", "venv"}:
+                if not dependency(k) or k in scan.incomplete or k in contains_blocked:
+                    continue
+            elif (pk in scan.markers and pk != profile) or (k in scan.hidden and k != profile) or name.startswith("."):
+                continue
+            # Windows protects both Users and the profile folder. Descend through these
+            # containers to reach this user's Downloads/Desktop, never another profile.
+            if pk == users and k != profile:
                 continue
             if protected_reason(kid):
-                if container(kid) and depth < 6:
-                    stack.append((kid, depth + 1))
+                if k == users or k == profile or not protected_reason(os.path.join(kid, "x")):
+                    stack.append(kid)
                 continue
-            if any(under(h, k) for h in hard):  # something inside is in use: look at the rest separately
-                if depth < 6:
-                    stack.append((kid, depth + 1))
+            if name in USER_FOLDERS or k == profile or k in contains_blocked:
+                stack.append(kid)
                 continue
             verdict = judge(kid, k)
             if verdict:
-                if verdict["group"] in ("games", "installers") and size < 200 * MB:
-                    continue
                 out.append(verdict | {"path": kid, "size": size, "title": os.path.basename(kid)})
-            elif verdict is None and depth < 6:
-                stack.append((kid, depth + 1))
+            elif verdict is None:
+                stack.append(kid)
     return out
 
 

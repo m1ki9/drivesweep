@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+from cleaner import review
 import os
 import shutil
 import subprocess
@@ -65,6 +66,7 @@ class Api:
     # Underscored attributes are hidden from JavaScript by pywebview.
     def __init__(self) -> None:
         self._drives: dict[str, _Drive] = {}  # "C:\\" -> scan; drives are scanned in the background at startup
+        self._review_items = {}
         self._current: str | None = None
         self._lock = threading.Lock()  # programs/evidence are loaded once, by whichever drive finishes first
         self._apps: list[dict] = []
@@ -130,6 +132,10 @@ class Api:
                 return None
             if old:
                 old.scan.cancel.set()
+            if fresh:
+                # A rescan must also notice newly installed and launched programs.
+                self._apps_loaded = False
+                self._icons_ready.clear()
             entry = self._drives[drive] = _Drive(drive)
             return entry
 
@@ -156,6 +162,8 @@ class Api:
                         a["size"] = size
         entry.phase = "Looking for duplicate files..."
         entry.dupes = junk.find_duplicates(entry.scan, self._apps, self._evidence["hard"])
+        entry.phase = "Measuring Windows caches..."
+        junk.scan_cache_sizes(entry.scan)
         entry.ready = True
 
     def start_scan(self, drive: str, fresh: bool = False) -> None:
@@ -209,10 +217,12 @@ class Api:
         s = self._scan
         programs = running_programs()
         drive = s.root
+        suggestions = junk.suggestions(drive, s, self._apps, programs, self._stuck, self._entry.dupes, self._evidence)
+        self._review_items = {x["path"]: x for x in suggestions if x["action"] == "checked_delete"}
         return {
             "drive": _usage(drive) | {"label": _volume_label(drive)},
             "admin": self.is_admin(),
-            "suggestions": junk.suggestions(drive, s, self._apps, programs, self._stuck, self._entry.dupes, self._evidence),
+            "suggestions": suggestions,
             "remembers_since": (self._evidence or {}).get("remembers_since"),
             "caches": junk.caches(drive, s, self._stuck["bytes"]) + self._recycle(drive),
             "apps": [a for a in self._apps if a["drive"] == drive[:2].upper()],
@@ -279,6 +289,17 @@ class Api:
         return out
 
     # ---- moving apps to another drive ------------------------------------------
+    def _review_snapshot(self, path):
+        info = self._review_items.get(path)
+        if not info or not under(nc(path), nc(self._scan.root)):
+            raise ValueError("Selection expired. Please rescan.")
+        warnings = self.check([path])
+        if warnings:
+            raise ValueError(" ".join(warnings[0]["warnings"]))
+        total, count, newest = review.snapshot(path)
+        if total != info["size"] or count != info["count"] or newest != info["last_used"]:
+            raise ValueError("Contents changed since the scan. Please rescan.")
+
     def move_plan(self, app_id: str) -> dict:
         """The app's folders (program files + data), drives it can go to, and programs that must be closed first."""
         app = next(a for a in self._apps if a["id"] == app_id)
@@ -338,6 +359,15 @@ class Api:
             action = item["action"]
             self._job_step = (i, len(items))
             self._job_label = f"{i + 1} of {len(items)}: {item.get('title') or item.get('path') or action}"
+            if action == "checked_delete" or (action == "delete" and item.get("path") in self._review_items):
+                path = item["path"]
+                try:
+                    self._review_snapshot(path)
+                except (OSError, ValueError) as exc:
+                    job.skip(path, str(exc))
+                    continue
+                self._review_items.pop(path, None)
+                action = "delete"
             if action in ("delete", "winold"):
                 if action == "winold":
                     take_ownership(item["path"])

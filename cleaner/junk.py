@@ -5,6 +5,7 @@ import ctypes
 import glob
 import hashlib
 import os
+from pathlib import Path
 import subprocess
 import time
 from collections import defaultdict
@@ -79,6 +80,18 @@ def _drive(path: str) -> str:
     return os.path.splitdrive(nc(path))[0]
 
 
+def scan_cache_sizes(scan: DriveScan) -> None:
+    """Measure skipped cache directories once before the drive becomes ready."""
+    for _, _, _, folders in CACHES:
+        for path in folders:
+            if scan.cancel.is_set():
+                return
+            if _drive(path) != nc(scan.root)[:2] or scan.folder_size(path) is not None:
+                continue
+            if os.path.isdir(path) and not os.path.isjunction(path) and not os.path.islink(path):
+                scan.size[nc(path)] = folder_bytes(path)
+
+
 def caches(drive: str, scan: DriveScan | None, stuck: dict[str, int] | None = None) -> list[dict]:
     """Cache folders on this drive. `stuck` = bytes per cache that couldn't be deleted last time (hidden)."""
     stuck = stuck or {}
@@ -90,7 +103,7 @@ def caches(drive: str, scan: DriveScan | None, stuck: dict[str, int] | None = No
         size = 0
         for f in folders:
             known = scan.folder_size(f) if scan else None
-            size += known if known is not None else folder_bytes(f)
+            size += (known or 0) if scan is not None else folder_bytes(f)
         size -= stuck.get(cid, 0)
         if size < 1024**2:
             continue
@@ -247,17 +260,17 @@ def suggestions(drive: str, scan: DriveScan, apps: list[dict], programs, stuck: 
         return (
             not protected_reason(p)
             and not any(under(p, t) or under(t, p) for t in taken)
-            and not any(under(p, o) for o in onedrive)
+            and not any(under(p, o) or under(o, p) for o in onedrive)
         )
 
     # 1. caches / temp
     for c in caches(drive, scan, stuck["bytes"]):
         if c["size"] >= 1024**2:
-            add("cache", None, c["size"], c["name"], c["desc"], risk="safe", action="clear", extra={"id": c["id"]})
+            add("cache", None, c["size"], c["name"], c["desc"], action="clear", extra={"id": c["id"]})
             taken.extend(nc(p) for p in c["paths"])
     size, items = recycle_bin(drive)
     if size:
-        add("cache", None, size, "Recycle Bin", f"{items:,} deleted items still taking up space.", risk="safe", action="recycle")
+        add("cache", None, size, "Recycle Bin", f"{items:,} deleted items still taking up space.", action="recycle")
 
     # 2. old Windows installs & hibernation
     for name in WINDOWS_OLD:
@@ -265,14 +278,14 @@ def suggestions(drive: str, scan: DriveScan, apps: list[dict], programs, stuck: 
         if os.path.isdir(p):
             s = scan.folder_size(p) or folder_bytes(p)
             add("system", p, s, "Previous Windows installation" if name == "Windows.old" else f"Windows upgrade files ({name})",
-                "Left over from a Windows upgrade. Deleting it removes the option to roll back.", risk="safe", action="winold")
+                "Left over from a Windows upgrade. Deleting it removes the option to roll back.", action="winold")
     for name in _listdir(drive):
         p = os.path.join(drive, name)
         k = nc(p)
         if (name.lower() in ROOT_TEMP or name.lower().endswith(".tmp")) and os.path.isdir(p) and not protected_reason(p) \
                 and now - (scan.newest.get(k) or now) > 30 * DAY:
             add("system", p, scan.size.get(k) or folder_bytes(p), f"Temporary folder ({name})",
-                "Left at the top of the drive by an installer or updater.", risk="safe",
+                "Left at the top of the drive by an installer or updater.",
                 last=scan.newest[k])
     if os.path.isdir(os.path.join(drive, "MSOCache")):
         p = os.path.join(drive, "MSOCache")
@@ -288,7 +301,7 @@ def suggestions(drive: str, scan: DriveScan, apps: list[dict], programs, stuck: 
     for item in unused.steam_leftovers(drive, evidence["steam"]):
         p = item["path"]
         size = scan.folder_size(p) or (folder_bytes(p) if os.path.isdir(p) else os.path.getsize(p))
-        add("launcher", p, size, os.path.basename(p), item["detail"], risk="safe", last=scan.newest.get(nc(p)))
+        add("launcher", p, size, os.path.basename(p), item["detail"], last=scan.newest.get(nc(p)))
 
     # 3. apps not used for 90+ days
     for a in apps:
@@ -318,7 +331,7 @@ def suggestions(drive: str, scan: DriveScan, apps: list[dict], programs, stuck: 
                 continue
             if used_by(kid, programs):
                 continue
-            add("leftover", kid, size, os.path.basename(kid), "No installed program uses this folder.",
+            add("leftover", kid, size, os.path.basename(kid), "No matching installation found. Check settings and saves before removal.",
                 last=scan.newest.get(k), hidden=k in scan.hidden)
 
     # 5. games, programs and folders nothing uses anymore, old installers, old personal folders (see unused.py)
@@ -326,7 +339,34 @@ def suggestions(drive: str, scan: DriveScan, apps: list[dict], programs, stuck: 
     for c in unused.find(drive, scan, evidence, [a for a in app_keys if len(a) >= 4], skip, lambda p: used_by(p, programs)):
         if free(c["path"]):
             add(c["group"], c["path"], c["size"], c["title"], c["detail"], last=c["last"], kind=c["last_kind"],
-                hidden=nc(c["path"]) in scan.hidden)
+                hidden=nc(c["path"]) in scan.hidden, action=c.get("action", "delete"),
+                extra={"count": c.get("count", 0)})
+
+    # Single-item review covers folders and their contents without double counting.
+    downloads = nc(os.path.join(U, "Downloads"))
+    duplicate_paths = {nc(row[0]) for group in dupes or [] for row in group}
+    for path, size, mtime, _, hidden in sorted(scan.big_files, key=lambda f: -f[1]):
+        if hidden or size < 25 * 1024**2 or now - mtime < 30 * DAY or nc(path) in duplicate_paths:
+            continue
+        key = nc(path)
+        ext = os.path.splitext(key)[1]
+        downloaded = under(key, downloads)
+        if not downloaded and (size < 100 * 1024**2 or ext not in PERSONAL_EXT or now - mtime < 90 * DAY):
+            continue
+        if ext in {".sys", ".dll", ".vhdx", ".vmdk", ".lnk"} or not free(key):
+            continue
+        if any(under(key, a) for a in program_areas + list(evidence["hard"])):
+            continue
+        parents = {nc(str(p)) for p in Path(path).parents}
+        if parents.intersection(scan.markers) or parents.intersection(scan.hidden):
+            continue
+        if any(p.startswith(("onedrive", "dropbox", "google drive", "icloud", ".")) for p in key.split(chr(92))):
+            continue
+        group = "download" if downloaded else "media"
+        reason = "Large download. Verify you still have the original." if downloaded else "Large personal file. Check your backup before removing."
+        add(group, path, size, os.path.basename(path), reason, action="checked_delete", last=mtime,
+            extra={"count": 1, "single_file": True})
+        taken.append(key)
 
     # 6. old installers / archives in Downloads
     downloads = nc(os.path.join(U, "Downloads"))
@@ -339,9 +379,11 @@ def suggestions(drive: str, scan: DriveScan, apps: list[dict], programs, stuck: 
     # 7. crash dumps / temp / backup files anywhere (includes hidden ones)
     for path, size, mtime, atime, hidden in sorted(scan.big_files, key=lambda f: -f[1]):
         p = nc(path)
-        if os.path.splitext(p)[1] in JUNK_EXT and now - mtime > 7 * DAY and free(p) and not used_by(os.path.dirname(p), programs):
+        if (os.path.splitext(p)[1] in JUNK_EXT and now - mtime > 7 * DAY and free(p)
+                and not any(under(p, a) for a in program_areas + evidence["hard"])
+                and not used_by(os.path.dirname(p), programs)):
             add("junkfiles", path, size, os.path.basename(path), f"{_JUNK_NAMES[os.path.splitext(p)[1]]}.",
-                risk="safe", last=mtime, hidden=hidden)
+                last=mtime, hidden=hidden)
 
     # 8. identical copies of the same file: keep the oldest, suggest the rest
     for group in dupes or []:

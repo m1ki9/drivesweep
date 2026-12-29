@@ -21,14 +21,10 @@ To remove DriveSweep, delete its shortcuts and the folder `%LOCALAPPDATA%\Progra
 When it opens, DriveSweep scans all your drives in the background, so by the time you pick one the
 results are ready. For each drive you get four tabs:
 
-- **Recommended**: everything worth deleting, grouped and sized, each with the reason and when it was
-  last opened or changed. Safe items (caches, temp files, crash dumps, old logs, Windows upgrade leftovers)
-  are pre-selected; everything else is marked *Review first*:
-  - games and programs nothing uses anymore (old game folders, old Steam/Riot installs, portable apps)
-  - installers, game repacks, ISOs and archives you don't need once something is installed
-  - files Steam leaves behind after you uninstall a game, and stale downloads
-  - leftovers from programs you uninstalled, duplicate files, big files you haven't opened in months
-  - old photos, videos and documents, shown separately so they're never mixed up with junk
+- **Recommended**: select **Old folders** or **Project dependencies** to find folders worth checking, even
+  without an installed app. See the size, file count, latest change and what triggered the suggestion.
+  Local cleanup choices below it include caches, installers, possible program leftovers, duplicate
+  copies and old files. Nothing in Recommended is checked by default.
 - **Apps**: installed programs and Microsoft Store apps with their icon, size and when they were last opened.
   - **Delete** runs the app's own uninstaller, waits for it to really finish, then offers to delete the
     folders it left behind (AppData, ProgramData, Program Files).
@@ -42,22 +38,32 @@ results are ready. For each drive you get four tabs:
 
 Deleting is **permanent** (not the Recycle Bin), always after a confirmation that lists everything and its size.
 
-## How it decides a folder is unused
+## Folder recommendations
 
-A folder is only suggested as an unused game or program when **all** of these hold (`cleaner/unused.py`):
+Select a folder or file in Recommended to include it in the total. The arrow opens its location in Explorer.
+Deletion is permanent after confirmation. Scanned recommendations are rechecked for changes in size,
+file count and latest modification, running apps, protected paths, links and cloud placeholders.
+Folders start at 25 MB and 30 days unchanged, or 60 days for personal data and archives.
 
-1. **Nothing points at it.** No installed program, game launcher (Steam, Epic and Riot install records),
-   Windows service, autostart entry or running program uses it. Links are followed, so moved apps still count.
-2. **Nothing in it was opened recently.** Windows keeps a launch record for every program it starts
-   (`C:\Windows\Prefetch`) with the program's full path and last run time. DriveSweep decodes these and
-   knows when anything inside a folder was last opened. This needs admin; without it the rule is
-   "no shortcut, and nothing changed for a year".
-3. **Nothing big inside changed recently.** Games rewrite small configs and logs even when you don't play
-   them, so only files of 1 MB and up count as a real change.
-4. **It isn't your stuff.** Folders that are 30%+ photos, videos, music or documents are never called
-   leftovers.
+**What the dates mean.** The newest file modification time in a subtree is evidence of change,
+not a record of use. Reading a file may leave this date unchanged. Folder sizes are logical sizes.
+Compression, sparse files and hard links can make actual free space differ. See
+[Windows file times](https://learn.microsoft.com/en-us/windows/win32/sysinfo/file-times) and
+[NTFS disk space accounting](https://learn.microsoft.com/en-us/troubleshoot/windows-server/backup-and-storage/disk-space-problems-on-ntfs-volumes).
 
-The topmost unused folder is reported, so an old games folder is one item, not fifty.
+**What is included.** DriveSweep reports the outermost qualifying folder once. If recent activity
+or a known app rules out a parent, older siblings can still qualify. Files such as personal media,
+archives and databases trigger special warnings. Inside recognised projects the folder panel looks
+for old node_modules with package.json and an npm lockfile, or a Python virtual environment with
+pyvenv.cfg and a requirements.txt in its parent. Check for local changes and confirm you can
+rebuild in a separate directory before cleanup. See [npm ci](https://docs.npmjs.com/cli/commands/npm-ci/)
+and [Python environments](https://docs.python.org/3/library/venv.html).
+
+**What is skipped.** The folder panel avoids protected Windows areas, other profiles under Users,
+known installation paths, detected sync roots and folders with incomplete scans. It checks program,
+launcher, process and shortcut references and considers Windows Prefetch launch dates when available.
+These signals cannot detect every app, cloud account or backup. Rescan after installing software or
+changing files. Recommendations are local and require no network service.
 
 ## License
 
